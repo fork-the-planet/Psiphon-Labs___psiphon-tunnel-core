@@ -6,8 +6,11 @@ package tls
 
 import (
 	"crypto"
+	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/x509"
 	"hash"
+	"time"
 )
 
 // ClientHandshakeState includes both TLS 1.3-only and TLS 1.2-only states,
@@ -24,7 +27,7 @@ type PubClientHandshakeState struct {
 	ServerHello  *PubServerHelloMsg
 	Hello        *PubClientHelloMsg
 	MasterSecret []byte
-	Session      *ClientSessionState
+	Session      *SessionState
 
 	State12 TLS12OnlyState
 	State13 TLS13OnlyState
@@ -34,16 +37,25 @@ type PubClientHandshakeState struct {
 
 // TLS 1.3 only
 type TLS13OnlyState struct {
-	Suite                *PubCipherSuiteTLS13
-	EcdheParams          EcdheParameters
-	KeySharesEcdheParams KeySharesEcdheParameters
-	EarlySecret          []byte
-	BinderKey            []byte
-	CertReq              *CertificateRequestMsgTLS13
-	UsingPSK             bool
-	SentDummyCCS         bool
-	Transcript           hash.Hash
-	TrafficSecret        []byte // client_application_traffic_secret_0
+	// Deprecated: Use KeyShareKeys instead. KeyShareKeys will take precedence if both are set.
+	// Support may be removed in the future.
+	EcdheKey *ecdh.PrivateKey
+	// Deprecated: Use KeyShareKeys instead. This variable is no longer used.
+	// Will be removed in the future.
+	KeySharesParams *KeySharesParameters
+	// Deprecated: Use KeyShareKeys instead. This variable is no longer used.
+	// Will be removed in the future.
+	KEMKey *KemPrivateKey
+
+	KeyShareKeys  *KeySharePrivateKeys
+	Suite         *PubCipherSuiteTLS13
+	EarlySecret   []byte
+	BinderKey     []byte
+	CertReq       *CertificateRequestMsgTLS13
+	UsingPSK      bool // don't set this field when building client hello
+	SentDummyCCS  bool
+	Transcript    hash.Hash
+	TrafficSecret []byte // client_application_traffic_secret_0
 }
 
 // TLS 1.2 and before only
@@ -52,27 +64,42 @@ type TLS12OnlyState struct {
 	Suite        PubCipherSuite
 }
 
+func (chs *TLS13OnlyState) private13KeyShareKeys() *keySharePrivateKeys {
+	if chs.KeyShareKeys != nil {
+		return chs.KeyShareKeys.ToPrivate()
+	}
+
+	if chs.EcdheKey != nil {
+		return &keySharePrivateKeys{
+			ecdhe: chs.EcdheKey,
+		}
+	}
+
+	return nil
+}
+
+// func kyberGoToCircl(kyberKey *mlkem768.DecapsulationKey, ecdhKey *ecdh.PrivateKey) (kem.PrivateKey, error) {
+// 	return hybrid.Kyber768X25519().UnmarshalBinaryPrivateKey(append(ecdhKey.Bytes(), kyberKey.Bytes()...))
+// }
+
 func (chs *PubClientHandshakeState) toPrivate13() *clientHandshakeStateTLS13 {
 	if chs == nil {
 		return nil
 	} else {
 		return &clientHandshakeStateTLS13{
-			c:                    chs.C,
-			serverHello:          chs.ServerHello.getPrivatePtr(),
-			hello:                chs.Hello.getPrivatePtr(),
-			ecdheParams:          chs.State13.EcdheParams,
-			keySharesEcdheParams: chs.State13.KeySharesEcdheParams,
+			c:            chs.C,
+			serverHello:  chs.ServerHello.getPrivatePtr(),
+			hello:        chs.Hello.getPrivatePtr(),
+			keyShareKeys: chs.State13.private13KeyShareKeys(),
 
-			session:     chs.Session,
-			earlySecret: chs.State13.EarlySecret,
-			binderKey:   chs.State13.BinderKey,
+			session:   chs.Session,
+			binderKey: chs.State13.BinderKey,
 
 			certReq:       chs.State13.CertReq.toPrivate(),
 			usingPSK:      chs.State13.UsingPSK,
 			sentDummyCCS:  chs.State13.SentDummyCCS,
 			suite:         chs.State13.Suite.toPrivate(),
 			transcript:    chs.State13.Transcript,
-			masterSecret:  chs.MasterSecret,
 			trafficSecret: chs.State13.TrafficSecret,
 
 			uconn: chs.uconn,
@@ -85,16 +112,15 @@ func (chs13 *clientHandshakeStateTLS13) toPublic13() *PubClientHandshakeState {
 		return nil
 	} else {
 		tls13State := TLS13OnlyState{
-			KeySharesEcdheParams: chs13.keySharesEcdheParams,
-			EcdheParams:          chs13.ecdheParams,
-			EarlySecret:          chs13.earlySecret,
-			BinderKey:            chs13.binderKey,
-			CertReq:              chs13.certReq.toPublic(),
-			UsingPSK:             chs13.usingPSK,
-			SentDummyCCS:         chs13.sentDummyCCS,
-			Suite:                chs13.suite.toPublic(),
-			TrafficSecret:        chs13.trafficSecret,
-			Transcript:           chs13.transcript,
+			KeyShareKeys:  chs13.keyShareKeys.ToPublic(),
+			EarlySecret:   chs13.earlySecret.Secret(),
+			BinderKey:     chs13.binderKey,
+			CertReq:       chs13.certReq.toPublic(),
+			UsingPSK:      chs13.usingPSK,
+			SentDummyCCS:  chs13.sentDummyCCS,
+			Suite:         chs13.suite.toPublic(),
+			TrafficSecret: chs13.trafficSecret,
+			Transcript:    chs13.transcript,
 		}
 		return &PubClientHandshakeState{
 			C:           chs13.c,
@@ -103,7 +129,7 @@ func (chs13 *clientHandshakeStateTLS13) toPublic13() *PubClientHandshakeState {
 
 			Session: chs13.session,
 
-			MasterSecret: chs13.masterSecret,
+			MasterSecret: chs13.masterSecret.Secret(),
 
 			State13: tls13State,
 
@@ -156,12 +182,15 @@ func (chs12 *clientHandshakeState) toPublic12() *PubClientHandshakeState {
 	}
 }
 
-type EcdheParameters interface {
-	ecdheParameters
-}
+// type EcdheParameters interface {
+// 	ecdheParameters
+// }
 
 type CertificateRequestMsgTLS13 struct {
-	Raw                              []byte
+	// Deprecated: crypto/tls no longer use this variable. This field won't be read or used by utls, but will still be populated.
+	// Support may be removed in the future.
+	Raw []byte
+
 	OcspStapling                     bool
 	Scts                             bool
 	SupportedSignatureAlgorithms     []SignatureScheme
@@ -173,8 +202,13 @@ func (crm *certificateRequestMsgTLS13) toPublic() *CertificateRequestMsgTLS13 {
 	if crm == nil {
 		return nil
 	} else {
+		rawBytes := []byte{}
+		if raw, err := crm.marshal(); err == nil {
+			rawBytes = raw
+		}
+
 		return &CertificateRequestMsgTLS13{
-			Raw:                              crm.raw,
+			Raw:                              rawBytes,
 			OcspStapling:                     crm.ocspStapling,
 			Scts:                             crm.scts,
 			SupportedSignatureAlgorithms:     crm.supportedSignatureAlgorithms,
@@ -189,7 +223,6 @@ func (crm *CertificateRequestMsgTLS13) toPrivate() *certificateRequestMsgTLS13 {
 		return nil
 	} else {
 		return &certificateRequestMsgTLS13{
-			raw:                              crm.Raw,
 			ocspStapling:                     crm.OcspStapling,
 			scts:                             crm.Scts,
 			supportedSignatureAlgorithms:     crm.SupportedSignatureAlgorithms,
@@ -233,7 +266,7 @@ func (c *PubCipherSuiteTLS13) toPrivate() *cipherSuiteTLS13 {
 }
 
 type PubServerHelloMsg struct {
-	Raw                          []byte
+	Raw                          []byte // renamed to serverHelloMsg.original in crypto/tls
 	Vers                         uint16
 	Random                       []byte
 	SessionId                    []byte
@@ -243,15 +276,15 @@ type PubServerHelloMsg struct {
 	NextProtos                   []string
 	OcspStapling                 bool
 	Scts                         [][]byte
-	Ems                          bool
-	TicketSupported              bool
+	ExtendedMasterSecret         bool
+	TicketSupported              bool // used by go tls to determine whether to add the session ticket ext
 	SecureRenegotiation          []byte
 	SecureRenegotiationSupported bool
 	AlpnProtocol                 string
 
 	// 1.3
 	SupportedVersion        uint16
-	ServerShare             keyShare
+	ServerShare             KeyShare
 	SelectedIdentityPresent bool
 	SelectedIdentity        uint16
 	Cookie                  []byte  // HelloRetryRequest extension
@@ -264,7 +297,7 @@ func (shm *PubServerHelloMsg) getPrivatePtr() *serverHelloMsg {
 		return nil
 	} else {
 		return &serverHelloMsg{
-			raw:                          shm.Raw,
+			original:                     shm.Raw,
 			vers:                         shm.Vers,
 			random:                       shm.Random,
 			sessionId:                    shm.SessionId,
@@ -274,13 +307,13 @@ func (shm *PubServerHelloMsg) getPrivatePtr() *serverHelloMsg {
 			nextProtos:                   shm.NextProtos,
 			ocspStapling:                 shm.OcspStapling,
 			scts:                         shm.Scts,
-			ems:                          shm.Ems,
+			extendedMasterSecret:         shm.ExtendedMasterSecret,
 			ticketSupported:              shm.TicketSupported,
 			secureRenegotiation:          shm.SecureRenegotiation,
 			secureRenegotiationSupported: shm.SecureRenegotiationSupported,
 			alpnProtocol:                 shm.AlpnProtocol,
 			supportedVersion:             shm.SupportedVersion,
-			serverShare:                  shm.ServerShare,
+			serverShare:                  shm.ServerShare.ToPrivate(),
 			selectedIdentityPresent:      shm.SelectedIdentityPresent,
 			selectedIdentity:             shm.SelectedIdentity,
 			cookie:                       shm.Cookie,
@@ -294,7 +327,7 @@ func (shm *serverHelloMsg) getPublicPtr() *PubServerHelloMsg {
 		return nil
 	} else {
 		return &PubServerHelloMsg{
-			Raw:                          shm.raw,
+			Raw:                          shm.original,
 			Vers:                         shm.vers,
 			Random:                       shm.random,
 			SessionId:                    shm.sessionId,
@@ -304,13 +337,13 @@ func (shm *serverHelloMsg) getPublicPtr() *PubServerHelloMsg {
 			NextProtos:                   shm.nextProtos,
 			OcspStapling:                 shm.ocspStapling,
 			Scts:                         shm.scts,
-			Ems:                          shm.ems,
+			ExtendedMasterSecret:         shm.extendedMasterSecret,
 			TicketSupported:              shm.ticketSupported,
 			SecureRenegotiation:          shm.secureRenegotiation,
 			SecureRenegotiationSupported: shm.secureRenegotiationSupported,
 			AlpnProtocol:                 shm.alpnProtocol,
 			SupportedVersion:             shm.supportedVersion,
-			ServerShare:                  shm.serverShare,
+			ServerShare:                  shm.serverShare.ToPublic(),
 			SelectedIdentityPresent:      shm.selectedIdentityPresent,
 			SelectedIdentity:             shm.selectedIdentity,
 			Cookie:                       shm.cookie,
@@ -320,7 +353,7 @@ func (shm *serverHelloMsg) getPublicPtr() *PubServerHelloMsg {
 }
 
 type PubClientHelloMsg struct {
-	Raw                          []byte
+	Raw                          []byte // renamed to clientHelloMsg.original in crypto/tls
 	Vers                         uint16
 	Random                       []byte
 	SessionId                    []byte
@@ -349,42 +382,59 @@ type PubClientHelloMsg struct {
 	PskModes                         []uint8
 	PskIdentities                    []PskIdentity
 	PskBinders                       [][]byte
+	QuicTransportParameters          []byte
+
+	cachedPrivateHello   *clientHelloMsg // todo: further optimize to reduce clientHelloMsg construction
+	encryptedClientHello []byte
 }
 
 func (chm *PubClientHelloMsg) getPrivatePtr() *clientHelloMsg {
 	if chm == nil {
 		return nil
 	} else {
-		return &clientHelloMsg{
-			raw:                          chm.Raw,
-			vers:                         chm.Vers,
-			random:                       chm.Random,
-			sessionId:                    chm.SessionId,
-			cipherSuites:                 chm.CipherSuites,
-			compressionMethods:           chm.CompressionMethods,
-			nextProtoNeg:                 chm.NextProtoNeg,
-			serverName:                   chm.ServerName,
-			ocspStapling:                 chm.OcspStapling,
-			scts:                         chm.Scts,
-			ems:                          chm.Ems,
-			supportedCurves:              chm.SupportedCurves,
-			supportedPoints:              chm.SupportedPoints,
-			ticketSupported:              chm.TicketSupported,
-			sessionTicket:                chm.SessionTicket,
-			supportedSignatureAlgorithms: chm.SupportedSignatureAlgorithms,
-			secureRenegotiation:          chm.SecureRenegotiation,
-			secureRenegotiationSupported: chm.SecureRenegotiationSupported,
-			alpnProtocols:                chm.AlpnProtocols,
-
+		private := &clientHelloMsg{
+			original:                         chm.Raw,
+			vers:                             chm.Vers,
+			random:                           chm.Random,
+			sessionId:                        chm.SessionId,
+			cipherSuites:                     chm.CipherSuites,
+			compressionMethods:               chm.CompressionMethods,
+			serverName:                       chm.ServerName,
+			ocspStapling:                     chm.OcspStapling,
+			supportedCurves:                  chm.SupportedCurves,
+			supportedPoints:                  chm.SupportedPoints,
+			ticketSupported:                  chm.TicketSupported,
+			sessionTicket:                    chm.SessionTicket,
+			supportedSignatureAlgorithms:     chm.SupportedSignatureAlgorithms,
 			supportedSignatureAlgorithmsCert: chm.SupportedSignatureAlgorithmsCert,
-			supportedVersions:                chm.SupportedVersions,
-			cookie:                           chm.Cookie,
-			keyShares:                        KeyShares(chm.KeyShares).ToPrivate(),
-			earlyData:                        chm.EarlyData,
-			pskModes:                         chm.PskModes,
-			pskIdentities:                    PskIdentities(chm.PskIdentities).ToPrivate(),
-			pskBinders:                       chm.PskBinders,
+			secureRenegotiationSupported:     chm.SecureRenegotiationSupported,
+			secureRenegotiation:              chm.SecureRenegotiation,
+			extendedMasterSecret:             chm.Ems,
+			alpnProtocols:                    chm.AlpnProtocols,
+			scts:                             chm.Scts,
+
+			supportedVersions:       chm.SupportedVersions,
+			cookie:                  chm.Cookie,
+			keyShares:               KeyShares(chm.KeyShares).ToPrivate(),
+			earlyData:               chm.EarlyData,
+			pskModes:                chm.PskModes,
+			pskIdentities:           PskIdentities(chm.PskIdentities).ToPrivate(),
+			pskBinders:              chm.PskBinders,
+			quicTransportParameters: chm.QuicTransportParameters,
+			encryptedClientHello:    chm.encryptedClientHello,
+
+			nextProtoNeg: chm.NextProtoNeg,
 		}
+		chm.cachedPrivateHello = private
+		return private
+	}
+}
+
+func (chm *PubClientHelloMsg) getCachedPrivatePtr() *clientHelloMsg {
+	if chm == nil {
+		return nil
+	} else {
+		return chm.cachedPrivateHello
 	}
 }
 
@@ -393,7 +443,7 @@ func (chm *clientHelloMsg) getPublicPtr() *PubClientHelloMsg {
 		return nil
 	} else {
 		return &PubClientHelloMsg{
-			Raw:                          chm.raw,
+			Raw:                          chm.original,
 			Vers:                         chm.vers,
 			Random:                       chm.random,
 			SessionId:                    chm.sessionId,
@@ -403,7 +453,7 @@ func (chm *clientHelloMsg) getPublicPtr() *PubClientHelloMsg {
 			ServerName:                   chm.serverName,
 			OcspStapling:                 chm.ocspStapling,
 			Scts:                         chm.scts,
-			Ems:                          chm.ems,
+			Ems:                          chm.extendedMasterSecret,
 			SupportedCurves:              chm.supportedCurves,
 			SupportedPoints:              chm.supportedPoints,
 			TicketSupported:              chm.ticketSupported,
@@ -421,6 +471,9 @@ func (chm *clientHelloMsg) getPublicPtr() *PubClientHelloMsg {
 			PskModes:                         chm.pskModes,
 			PskIdentities:                    pskIdentities(chm.pskIdentities).ToPublic(),
 			PskBinders:                       chm.pskBinders,
+			QuicTransportParameters:          chm.quicTransportParameters,
+			cachedPrivateHello:               chm,
+			encryptedClientHello:             chm.encryptedClientHello,
 		}
 	}
 }
@@ -507,22 +560,48 @@ type FinishedHash struct {
 	Buffer []byte
 
 	Version uint16
-	Prf     func(result, secret, label, seed []byte)
+	Prfv2   prfFunc
+
+	// Deprecated: Use Prfv2 instead. Prfv2 will be used if both are set.
+	Prf prfFuncOld
+}
+
+type prfFuncOld func(result, secret, label, seed []byte)
+
+func prfFuncV1ToV2(v1 prfFuncOld) prfFunc {
+	return func(secret []byte, label string, seed []byte, keyLen int) []byte {
+		res := make([]byte, keyLen)
+		v1(res, secret, []byte(label), seed)
+		return res
+	}
+}
+
+func prfFuncV2ToV1(v2 prfFunc) prfFuncOld {
+	return func(result, secret, label, seed []byte) {
+		copy(result, v2(secret, string(label), seed, len(result)))
+	}
 }
 
 func (fh *FinishedHash) getPrivateObj() finishedHash {
 	if fh == nil {
 		return finishedHash{}
 	} else {
-		return finishedHash{
+		res := finishedHash{
 			client:    fh.Client,
 			server:    fh.Server,
 			clientMD5: fh.ClientMD5,
 			serverMD5: fh.ServerMD5,
 			buffer:    fh.Buffer,
 			version:   fh.Version,
-			prf:       fh.Prf,
 		}
+
+		if fh.Prfv2 != nil {
+			res.prf = fh.Prfv2
+		} else if fh.Prf != nil {
+			res.prf = prfFuncV1ToV2(fh.Prf)
+		}
+
+		return res
 	}
 }
 
@@ -530,14 +609,19 @@ func (fh *finishedHash) getPublicObj() FinishedHash {
 	if fh == nil {
 		return FinishedHash{}
 	} else {
-		return FinishedHash{
+		res := FinishedHash{
 			Client:    fh.client,
 			Server:    fh.server,
 			ClientMD5: fh.clientMD5,
 			ServerMD5: fh.serverMD5,
 			Buffer:    fh.buffer,
 			Version:   fh.version,
-			Prf:       fh.prf}
+		}
+
+		res.Prfv2 = fh.prf
+		res.Prf = prfFuncV2ToV1(fh.prf)
+
+		return res
 	}
 }
 
@@ -547,20 +631,28 @@ type KeyShare struct {
 	Data  []byte  `json:"key_exchange,omitempty"` // optional
 }
 
+func (ks KeyShare) ToPrivate() keyShare {
+	return keyShare{group: ks.Group, data: ks.Data}
+}
+
+func (ks keyShare) ToPublic() KeyShare {
+	return KeyShare{Group: ks.group, Data: ks.data}
+}
+
 type KeyShares []KeyShare
 type keyShares []keyShare
 
 func (kss keyShares) ToPublic() []KeyShare {
 	var KSS []KeyShare
 	for _, ks := range kss {
-		KSS = append(KSS, KeyShare{Data: ks.data, Group: ks.group})
+		KSS = append(KSS, ks.ToPublic())
 	}
 	return KSS
 }
 func (KSS KeyShares) ToPrivate() []keyShare {
 	var kss []keyShare
 	for _, KS := range KSS {
-		kss = append(kss, keyShare{data: KS.Data, group: KS.Group})
+		kss = append(kss, KS.ToPrivate())
 	}
 	return kss
 }
@@ -601,71 +693,127 @@ func MakeClientSessionState(
 	MasterSecret []byte,
 	ServerCertificates []*x509.Certificate,
 	VerifiedChains [][]*x509.Certificate) *ClientSessionState {
-	css := ClientSessionState{sessionTicket: SessionTicket,
-		vers:               Vers,
-		cipherSuite:        CipherSuite,
-		masterSecret:       MasterSecret,
-		serverCertificates: ServerCertificates,
-		verifiedChains:     VerifiedChains}
-	return &css
+	// TODO: Add EMS to this constructor in uTLS v2
+	css := &ClientSessionState{
+		session: &SessionState{
+			version:          Vers,
+			cipherSuite:      CipherSuite,
+			secret:           MasterSecret,
+			peerCertificates: ServerCertificates,
+			verifiedChains:   VerifiedChains,
+			ticket:           SessionTicket,
+		},
+	}
+	return css
 }
 
 // Encrypted ticket used for session resumption with server
 func (css *ClientSessionState) SessionTicket() []uint8 {
-	return css.sessionTicket
+	return css.session.ticket
 }
 
 // SSL/TLS version negotiated for the session
 func (css *ClientSessionState) Vers() uint16 {
-	return css.vers
+	return css.session.version
 }
 
 // Ciphersuite negotiated for the session
 func (css *ClientSessionState) CipherSuite() uint16 {
-	return css.cipherSuite
+	return css.session.cipherSuite
 }
 
 // MasterSecret generated by client on a full handshake
 func (css *ClientSessionState) MasterSecret() []byte {
-	return css.masterSecret
+	return css.session.secret
+}
+
+func (css *ClientSessionState) EMS() bool {
+	return css.session.extMasterSecret
 }
 
 // Certificate chain presented by the server
 func (css *ClientSessionState) ServerCertificates() []*x509.Certificate {
-	return css.serverCertificates
+	return css.session.peerCertificates
 }
 
 // Certificate chains we built for verification
 func (css *ClientSessionState) VerifiedChains() [][]*x509.Certificate {
-	return css.verifiedChains
+	return css.session.verifiedChains
 }
 
 func (css *ClientSessionState) SetSessionTicket(SessionTicket []uint8) {
-	css.sessionTicket = SessionTicket
+	css.session.ticket = SessionTicket
 }
+
 func (css *ClientSessionState) SetVers(Vers uint16) {
-	css.vers = Vers
+	if css.session == nil {
+		css.session = &SessionState{}
+	}
+	css.session.version = Vers
 }
+
 func (css *ClientSessionState) SetCipherSuite(CipherSuite uint16) {
-	css.cipherSuite = CipherSuite
+	if css.session == nil {
+		css.session = &SessionState{}
+	}
+	css.session.cipherSuite = CipherSuite
 }
+
+func (css *ClientSessionState) SetCreatedAt(createdAt uint64) {
+	if css.session == nil {
+		css.session = &SessionState{}
+	}
+	css.session.createdAt = createdAt
+}
+
 func (css *ClientSessionState) SetMasterSecret(MasterSecret []byte) {
-	css.masterSecret = MasterSecret
+	if css.session == nil {
+		css.session = &SessionState{}
+	}
+	css.session.secret = MasterSecret
 }
+
+func (css *ClientSessionState) SetEMS(ems bool) {
+	if css.session == nil {
+		css.session = &SessionState{}
+	}
+	css.session.extMasterSecret = ems
+}
+
 func (css *ClientSessionState) SetServerCertificates(ServerCertificates []*x509.Certificate) {
-	css.serverCertificates = ServerCertificates
+	if css.session == nil {
+		css.session = &SessionState{}
+	}
+	css.session.peerCertificates = ServerCertificates
 }
+
 func (css *ClientSessionState) SetVerifiedChains(VerifiedChains [][]*x509.Certificate) {
-	css.verifiedChains = VerifiedChains
+	if css.session == nil {
+		css.session = &SessionState{}
+	}
+	css.session.verifiedChains = VerifiedChains
+}
+
+func (css *ClientSessionState) SetUseBy(useBy uint64) {
+	if css.session == nil {
+		css.session = &SessionState{}
+	}
+	css.session.useBy = useBy
+}
+
+func (css *ClientSessionState) SetAgeAdd(ageAdd uint32) {
+	if css.session == nil {
+		css.session = &SessionState{}
+	}
+	css.session.ageAdd = ageAdd
 }
 
 // TicketKey is the internal representation of a session ticket key.
 type TicketKey struct {
-	// KeyName is an opaque byte string that serves to identify the session
-	// ticket key. It's exposed as plaintext in every session ticket.
-	KeyName [ticketKeyNameLen]byte
 	AesKey  [16]byte
 	HmacKey [16]byte
+	// created is the time at which this ticket key was created. See Config.ticketKeys.
+	Created time.Time
 }
 
 type TicketKeys []TicketKey
@@ -681,17 +829,17 @@ func TicketKeyFromBytes(b [32]byte) TicketKey {
 
 func (tk ticketKey) ToPublic() TicketKey {
 	return TicketKey{
-		KeyName: tk.keyName,
 		AesKey:  tk.aesKey,
 		HmacKey: tk.hmacKey,
+		Created: tk.created,
 	}
 }
 
 func (TK TicketKey) ToPrivate() ticketKey {
 	return ticketKey{
-		keyName: TK.KeyName,
 		aesKey:  TK.AesKey,
 		hmacKey: TK.HmacKey,
+		created: TK.Created,
 	}
 }
 
@@ -709,4 +857,69 @@ func (TKS TicketKeys) ToPrivate() []ticketKey {
 		tks = append(tks, TK.ToPrivate())
 	}
 	return tks
+}
+
+type kemPrivateKey struct {
+	secretKey any
+	curveID   CurveID
+}
+
+// Deprecated: Use KeySharePrivateKeys instead. This type is no longer used.
+// Will be removed in the future.
+type KemPrivateKey struct {
+	SecretKey any
+	CurveID   CurveID
+}
+
+func (kpk *KemPrivateKey) ToPrivate() *kemPrivateKey {
+	if kpk == nil {
+		return nil
+	} else {
+		return &kemPrivateKey{
+			secretKey: kpk.SecretKey,
+			curveID:   kpk.CurveID,
+		}
+	}
+}
+
+func (kpk *kemPrivateKey) ToPublic() *KemPrivateKey {
+	if kpk == nil {
+		return nil
+	} else {
+		return &KemPrivateKey{
+			SecretKey: kpk.secretKey,
+			CurveID:   kpk.curveID,
+		}
+	}
+}
+
+type KeySharePrivateKeys struct {
+	CurveID    CurveID
+	Ecdhe      *ecdh.PrivateKey
+	Mlkem      *mlkem.DecapsulationKey768
+	MlkemEcdhe *ecdh.PrivateKey
+}
+
+func (ksp *KeySharePrivateKeys) ToPrivate() *keySharePrivateKeys {
+	if ksp == nil {
+		return nil
+	}
+	return &keySharePrivateKeys{
+		curveID:    ksp.CurveID,
+		ecdhe:      ksp.Ecdhe,
+		mlkem:      ksp.Mlkem,
+		mlkemEcdhe: ksp.MlkemEcdhe,
+	}
+}
+
+func (ksp *keySharePrivateKeys) ToPublic() *KeySharePrivateKeys {
+	if ksp == nil {
+		return nil
+	}
+	return &KeySharePrivateKeys{
+		CurveID:    ksp.curveID,
+		Ecdhe:      ksp.ecdhe,
+		Mlkem:      ksp.mlkem,
+		MlkemEcdhe: ksp.mlkemEcdhe,
+	}
 }
